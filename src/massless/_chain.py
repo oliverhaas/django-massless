@@ -58,7 +58,7 @@ class MasslessChain:
         self._exception_middleware: list = []
         self._middleware_chain: Any = None
         # The middleware instances in build order (innermost-first), for introspection/tests.
-        # A registry-substituted entry is the FastLayer instance, not the real Django class.
+        # A registry-substituted entry is the massless substitute, not the real Django class.
         self.layers: list = []
         self._build()
 
@@ -82,9 +82,8 @@ class MasslessChain:
             # Substitute a fast re-implementation for an exact stock-path match; any other
             # (custom subclass, third-party) runs as the real Django class via import_string.
             fast = _REGISTRY.get(middleware_path) if self._fast_mw else None
-            # Any: the registry holds heterogeneous middleware classes and import_string is
-            # untyped; this mirrors Django's own dynamically-built load_middleware.
-            middleware: Any = fast if fast is not None else import_string(middleware_path)
+            # Any: import_string is untyped; this mirrors Django's own load_middleware.
+            middleware: Any = import_string(fast or middleware_path)
             middleware_can_sync = getattr(middleware, "sync_capable", True)
             middleware_can_async = getattr(middleware, "async_capable", False)
             if not middleware_can_sync and not middleware_can_async:

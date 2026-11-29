@@ -450,6 +450,7 @@ def test_chain_substitutes_stateful_fast_implementations():
     # The stateful built-ins (Session/CSRF/Auth/Messages) are substituted too, by our same-named
     # native-async subclasses -- not left as the stock MiddlewareMixin classes that thread-hop.
     from massless import _middleware as mw
+    from massless import _middleware_auth as mw_auth
 
     with override_settings(MIDDLEWARE=STATEFUL_STACK, ROOT_URLCONF=M, DEBUG=False, **_NO_DB_SESSION):
         handler = MasslessHandler()
@@ -457,10 +458,31 @@ def test_chain_substitutes_stateful_fast_implementations():
     assert {
         mw.SessionMiddleware,
         mw.CsrfViewMiddleware,
-        mw.AuthenticationMiddleware,
+        mw_auth.AuthenticationMiddleware,
         mw.MessageMiddleware,
     } <= classes
-    assert all(t.__module__ == "massless._middleware" for t in classes if t.__name__.endswith("Middleware"))
+    assert all(t.__module__.startswith("massless._middleware") for t in classes if t.__name__.endswith("Middleware"))
+
+
+def test_chain_starts_without_contrib_apps():
+    """A project without django.contrib.auth must start (fresh interpreter: no apps loaded)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import django; from django.conf import settings;"
+        "settings.configure(INSTALLED_APPS=[], ROOT_URLCONF='settings.urls',"
+        " MIDDLEWARE=['django.middleware.security.SecurityMiddleware']);"
+        "django.setup();"
+        "from massless.handler import MasslessHandler;"
+        "print(type(MasslessHandler()._chain.layers[0]).__module__)"
+    )
+    tests_dir = Path(__file__).parent
+    cmd = [sys.executable, "-c", code]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=tests_dir)  # noqa: S603 - fixed code
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "massless._middleware"
 
 
 # ----------------------------------------------------------------- stateful middleware differential
