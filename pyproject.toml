@@ -46,7 +46,7 @@ Repository = "https://github.com/oliverhaas/django-massless.git"
 
 [dependency-groups]
 dev = [
-  "cython==3.3.1",
+  "cython==3.3.2",
   "django-stubs==6.1.2",
   "mypy==2.4.1",
   "pre-commit==4.7.0",
