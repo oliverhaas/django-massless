@@ -79,9 +79,10 @@ memory, and responses use `Content-Length` framing, never chunked.
 ## Performance
 
 On one CPU core with no middleware, the django-asyncio fork and `MASSLESS_POOL_LIFECYCLE`,
-massless with `massless.JsonResponse` serves a JSON root endpoint at about 42,700 requests
-per second, versus about 41,100 for django-bolt and about 2,750 for
-uvicorn with stock Django. Plain Django views reach about 27,000. See
+massless serves a JSON root endpoint about 10 times as fast as uvicorn with stock Django. It
+reaches about 0.7 of django-bolt's rate with `massless.JsonResponse` and about 0.6 with plain
+views. With seven common middleware, massless is about 4.5 times as fast as uvicorn on stock
+Django and about 7 times with the fork and pool lifecycle. See
 [STATUS.md](STATUS.md#latest-results) for all numbers and the conditions they were measured in.
 
 ## License

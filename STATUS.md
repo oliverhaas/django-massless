@@ -4,8 +4,8 @@ Last updated 2026-11-29. Overwrite a section when it changes. Git history keeps 
 
 ## Where to continue
 
-1. Re-run the benchmarks on one core and replace the numbers in [Latest results](#latest-results). `benchmarks/run_all.sh` does not cover the `/fast-*` endpoints, `MASSLESS_POOL_LIFECYCLE=1` or the full middleware stack next to django-bolt. Add those configurations first. Run django-bolt as one process.
-2. Measure the full 7-middleware stack end to end with bombardier. All nine built-ins are substituted now, but only the in-process number exists for that state.
+1. Re-run `benchmarks/run_all.sh` on a quiet machine: load average below 1 from start to end, and nothing on cpu16 (the SMT sibling of cpu0). The 2026-11-29 run below had other sessions' test suites on the machine. Then decide if the gap to django-bolt in the fast tier needs profiling. The interleaved check below puts massless at about 0.7 of bolt under load.
+2. Make `run_all.sh` interleave the servers (all resident on cpu0, measured in turns). It runs them one after another now, so a load change during the run skews whole columns. The interleaved checks below did not have that problem.
 3. Fix the `db_heavy` hang. On the fork, the parallel prefetch borrows pooled connections and hangs under concurrency when massless serves it. A single request works.
 4. Remove the request helpers from the retired bolt-style API: `get_header`, `query_param`, `auth` and the lazy `user` in `src/massless/_request.pyx`, with their tests in `tests/test_request.py`. No source module calls them.
 5. Merge the duplicate fast path. `dispatch()` in `_protocol.pyx` inlines a copy of `MasslessHandler._fast_dispatch`, and `handle()` and the tests still use the original.
@@ -36,12 +36,13 @@ TCP (SO_REUSEPORT) -> uvloop -> _protocol.pyx: httptools parse -> lazy MasslessR
 | `_router.pyx` | Regex-free matcher over Django's own URL patterns; Django's resolver takes `re_path`, custom converters and ambiguous routes |
 | `handler.py` | `MasslessHandler(BaseHandler)`, `_fast_dispatch`, router-backed `resolve_request` |
 | `_chain.py` | `MasslessChain`, the massless `get_response_async`; pure Python because Cython made this kind of code slower |
-| `_middleware.py` | Native-async re-implementations with the same class names as Django's, and `REGISTRY` |
+| `_middleware.py` | Native-async subclasses of the Django built-ins with the same class names, and `REGISTRY` (stock dotted path to substitute dotted path) |
+| `_middleware_auth.py` | The `AuthenticationMiddleware` substitute, imported only when it is in `MIDDLEWARE` because its stock module needs `django.contrib.auth` installed |
 | `responses.py` | Opt-in `massless.JsonResponse` and `massless.HttpResponse`: `HttpResponse` subclasses with a lazy msgspec body |
 | `_proxy.py` | `REMOTE_ADDR` and trusted `X-Forwarded-Proto` / `X-Forwarded-For` |
 | `server.py`, `supervisor.py`, `__main__.py`, `runmassless` | Worker processes on `SO_REUSEPORT`, supervisor, lifecycle hooks, CLI |
 
-The chain substitutes these built-ins: Security, Session, Common, CSRF, Authentication, Messages, XFrameOptions, GZip and ConditionalGet. Session, CSRF, Authentication and Messages subclass the Django class and replace only `__acall__`. Every other middleware, `LocaleMiddleware` included, runs as its Django class.
+The chain substitutes these built-ins: Security, Session, Common, CSRF, Authentication, Messages, XFrameOptions, GZip and ConditionalGet. Each substitute subclasses the Django class of the installed Django and runs the inherited hooks in the event loop instead of through `sync_to_async`. Session and Messages also await an async mirror of `process_response`, because their save does I/O. Every other middleware, `LocaleMiddleware` included, runs as its Django class.
 
 ### Settings
 
@@ -53,33 +54,62 @@ The chain substitutes these built-ins: Security, Session, Common, CSRF, Authenti
 
 ### Tests
 
-219 passed, 1 skipped (fork-only) on stock Django 6.0.5 and Python 3.14.2, run on 2026-11-29. CI installs `--extra django`. `tests/test_chain.py` and `tests/test_fast_dispatch.py` are differential tests against Django's `get_response_async`.
+220 passed, 1 skipped on stock Django 6.0.5 and on the fork (Django 6.2.dev), Python 3.14.2, run on 2026-11-29. CI installs `--extra django`. `tests/test_chain.py` and `tests/test_fast_dispatch.py` are differential tests against Django's `get_response_async`.
 
 ## Latest results
 
-All runs use one core: the server is pinned with `taskset -c 0`, bombardier runs on cpus 4-12. Never compare these numbers with a multi-process run. The numbers come from runs between 2026-06-03 and 2026-06-06 with different scripts. Step 1 of [Where to continue](#where-to-continue) replaces them with one consistent run.
+All runs use one core: the server is pinned with `taskset -c 0`, bombardier runs on cpus 4-12 with 50 connections. Never compare these numbers with a multi-process run.
 
-### No middleware
+### run_all.sh, 2026-11-29
 
-Fork with `MASSLESS_POOL_LIFECYCLE=1`, median of 3 runs, requests per second.
+massless 27b2213, fork 596b352d22 (Django 6.2.dev), stock Django 6.0.5, django-bolt 02057c8, uvicorn 0.54.0, granian 2.8.9, Python 3.14.2, Ryzen 9 5950X with the performance governor. Each cell is the median of three 5-second runs, in requests per second. The JSON payloads are django-bolt's fixtures. `-` marks a massless-only endpoint, `n/a` an endpoint the server lacks.
 
-| Endpoint | massless + `massless.JsonResponse` | massless + plain Django views | django-bolt, 1 process |
-|---|--:|--:|--:|
-| `/` | 42,678 | 26,947 | 41,136 |
-| `/1k-json` | 38,185 | 20,060 | 33,901 |
-| `/10k-json` | 24,673 | not measured | 26,495 |
-| `/plaintext` | 41,990 | 33,436 | not measured |
+The machine was not quiet: the load average rose from 1.9 at the start to 6.8 at the end, and the servers ran one after another (stock group, fork group, django-bolt last). A single cell can be far off. The `+pool` dip at `fast-10k-json` is such an artifact: interleaved, pool lifecycle is faster there too (11,600 against 6,200 on stock Django).
 
-uvicorn with stock Django serves `/` at about 2,750 requests per second.
+No middleware:
 
-### Full middleware stack
+| endpoint | massless[django] | massless[django]+pool | uvicorn+django | massless[fork] | massless[fork]+pool | granian-rsgi+fork | django-bolt |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| root | 8308 | 13599 | 2246 | 14009 | 21569 | 7226 | 34314 |
+| sync-root | 6959 | 10453 | 1982 | 10459 | 14506 | 7751 | 35972 |
+| 1k-json | 7595 | 12127 | 2108 | 11905 | 17694 | 6899 | 32057 |
+| 10k-json | 5641 | 7528 | 2133 | 7631 | 9270 | 5316 | 23085 |
+| 100k-json | 1721 | 1938 | 815 | 1910 | 1890 | 1248 | 8229 |
+| items?q | 6405 | 8184 | 2278 | 9311 | 10058 | 6427 | 29868 |
+| plaintext | 8914 | 11376 | 2422 | 15842 | 25593 | 8061 | n/a |
+| fast-root | 8862 | 12495 | - | 16517 | 24134 | - | - |
+| fast-1k-json | 8597 | 13175 | - | 15806 | 20687 | - | - |
+| fast-10k-json | 7842 | 4423 | - | 13431 | 6943 | - | - |
+| fast-plaintext | 8888 | 11306 | - | 16020 | 17622 | - | - |
 
-`BENCH_FULL_MIDDLEWARE=1`: Security, Session, Common, CSRF, Authentication, Messages and XFrameOptions, with cookie-backed sessions and messages.
+Seven middleware (Security, Session, Common, CSRF, Authentication, Messages, XFrameOptions; cookie-backed sessions and messages). django-bolt runs no Django middleware, so it has no column here.
 
-- In process (`benchmarks/middleware_tax.py`, stock Django): about 810 requests per second with `MASSLESS_FAST_MIDDLEWARE=False`, about 3,270 with it on. Without substitution, Session, CSRF, Authentication and Messages cost 612 µs per request, and about 74% of that is `sync_to_async` thread hops.
-- End to end on `/`, measured when only Security, Common and XFrameOptions were substituted: uvicorn + stock Django 942, massless + stock Django 2,182, massless + fork 5,885.
+| endpoint | massless[django] | massless[django]+pool | massless[django] fast-mw off | uvicorn+django | massless[fork] | massless[fork]+pool | granian-rsgi+fork |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| root | 4160 | 5830 | 1757 | 919 | 4910 | 6285 | 4159 |
+| sync-root | 3898 | 5027 | 1710 | 848 | 4019 | 5029 | 4059 |
+| 1k-json | 4215 | 5515 | 1736 | 898 | 4687 | 5794 | 3886 |
+| 10k-json | 3486 | 4285 | 1607 | 848 | 3760 | 4592 | 3316 |
+| 100k-json | 1412 | 1566 | 962 | 612 | 1486 | 1647 | 1360 |
+| items?q | 4115 | 5281 | 1699 | 884 | 4570 | 5680 | 3900 |
+| plaintext | 4675 | 6025 | 1800 | 921 | 5231 | 6522 | 4252 |
+| fast-root | 4629 | 6080 | 1797 | - | 5103 | 6644 | - |
+| fast-1k-json | 4594 | 5829 | 1786 | - | 5139 | 6426 | - |
+| fast-10k-json | 4202 | 5449 | 1742 | - | 4754 | 6055 | - |
+| fast-plaintext | 4597 | 5969 | 1761 | - | 5112 | 6604 | - |
 
-django-bolt runs no Django middleware, so this stack has no django-bolt number.
+### Interleaved check against django-bolt, 2026-11-29
+
+massless (fork + `MASSLESS_POOL_LIFECYCLE=1`) and django-bolt both stayed resident on cpu0 and were measured in turns, so the load hit both equally (load average 4-6). Three rounds:
+
+| Server | `/fast-root` | `/` |
+|---|--:|--:|
+| massless, fork + pool | 26,400 | 21,000 |
+| django-bolt, 1 process | not served | 36,000 |
+
+massless reaches about 0.72 of bolt with `massless.JsonResponse` and 0.58 with plain views. The same check with massless at b4f67e8 (2026-06-06, with its June locked dependencies and fork) gave the same numbers within noise, so massless did not get slower since June. The June notes claimed 42,678 against bolt's 41,136. No result file recorded how they were measured, and they did not reproduce.
+
+The in-process middleware cost (`benchmarks/middleware_tax.py`, stock Django, 2026-06): about 810 requests per second with `MASSLESS_FAST_MIDDLEWARE=False` and about 3,270 with it on. Without substitution, Session, CSRF, Authentication and Messages cost 612 µs per request, and about 74% of that is `sync_to_async` thread hops.
 
 ### Database
 
@@ -101,6 +131,8 @@ The fork's harness (`django-asyncio/benchmarks/run.py`), Postgres behind Toxipro
 - Cython over Django's pipeline made it 5-14% slower on Python 3.14, because the specializing interpreter beats unspecialized C-API calls. Speed comes from less work: fewer objects, signals, tasks and awaits.
 - The biggest wins removed asyncio overhead. One drain task per connection replaced two tasks per request (+43%), and one inlined coroutine replaced a chain of five.
 - On stock Django, the middleware cost is the `sync_to_async(thread_sensitive=True)` hop per hook (about 57 µs), not the middleware logic.
+- Copied Django code drifts. Upstream Django main removed `django.utils.cache.cc_delim_re` and added the QUERY method, and the copied middleware hooks broke on the fork. Subclass the Django class and inherit its hooks.
+- On this shared machine, measure comparisons interleaved. The load from other sessions changes during a 45-minute sequential run.
 - A byte-identical differential test does not catch a coroutine that blocks the event loop. Add a thread assertion for code that can do sync I/O. `MessageMiddleware` had this bug with session storage.
 
 ## Known gaps

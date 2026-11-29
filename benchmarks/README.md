@@ -17,7 +17,7 @@ Cython sources, before you benchmark.
 
 | Path | Measures |
 |---|---|
-| [`run_all.sh`](run_all.sh) | End to end: massless (stock and fork), uvicorn + stock Django, granian RSGI + fork and django-bolt on the same endpoints. Prints a markdown table. |
+| [`run_all.sh`](run_all.sh) | End to end: massless (stock and fork), uvicorn + stock Django, granian RSGI + fork and django-bolt on the same endpoints. Prints one markdown table per mode. |
 | [`bench/`](bench/) | The Django app that `run_all.sh` serves: the plain endpoints and the `/fast-*` variants that return `massless.JsonResponse`. |
 | [`middleware_tax.py`](middleware_tax.py) | In process: the cost of each middleware in the full stack, with substitution on and off, and the cost of one bare `sync_to_async` hop. |
 | [`ceiling/`](ceiling/) | The HTTP layer alone: raw httptools + uvloop, then the massless request build and response serialization, both without Django. `profile_pipeline.py` profiles the Django path. |
@@ -26,21 +26,30 @@ Cython sources, before you benchmark.
 ## run_all.sh
 
 `run_all.sh` swaps the Django in `.venv` between stock and the fork, so do not run tests in
-parallel with it. It restores stock Django at the end.
+parallel with it. It restores stock Django at the end. Check `/proc/loadavg` before a run: the
+script records the load at start and end, and a busy machine makes the numbers worthless.
 
 ```console
-benchmarks/run_all.sh                            # no middleware
-BENCH_FULL_MIDDLEWARE=1 benchmarks/run_all.sh    # 7-middleware production stack
+benchmarks/run_all.sh                  # no middleware, then the 7-middleware stack
+MODES=lean benchmarks/run_all.sh       # no middleware only
 ```
+
+Every server answers the same endpoints, and the JSON payloads are django-bolt's own fixtures
+(`bench/data/`). Each cell is the median of `REPS` runs. `err` means a run got a non-2xx
+response. `n/a` means the server has no such endpoint, and `-` means the endpoint is
+massless-only. django-bolt runs no Django middleware, so it appears in the `lean` table only.
 
 | Env var | Default | Meaning |
 |---|---|---|
+| `MODES` | `lean full` | `lean` runs no middleware; `full` adds Security, Session, Common, CSRF, Authentication, Messages and XFrameOptions |
+| `REPS` | `3` | runs per cell; the table shows the median |
 | `SRV_CPU` / `CLI_CPU` | `0` / `4-12` | cores for the server and for bombardier |
-| `C` / `DUR` | `50` / `5s` | bombardier connections and duration per endpoint |
+| `C` / `DUR` | `50` / `5s` | bombardier connections and duration per run |
 | `PORT` | `8500` | port for each server in turn |
+| `LOG_DIR` | a new temp dir | server logs, one file per server and mode |
 | `FORK_SRC` | `../django-asyncio` | django-asyncio checkout |
 | `BOLT_REPO` | `../django-bolt` | django-bolt checkout with its own `.venv` |
-| `BENCH_FULL_MIDDLEWARE` | `0` | `1` enables Security, Session, Common, CSRF, Authentication, Messages and XFrameOptions |
 
-`bench/settings.py` also reads `MASSLESS_POOL_LIFECYCLE=1` and `MASSLESS_FAST_MIDDLEWARE=0`
-from the environment.
+The script sets `MASSLESS_POOL_LIFECYCLE=1` for the `+pool` columns and
+`MASSLESS_FAST_MIDDLEWARE=0` for the `fast-mw off` column. `bench/settings.py` reads both from
+the environment.

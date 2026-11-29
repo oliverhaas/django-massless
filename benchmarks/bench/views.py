@@ -1,17 +1,14 @@
-"""Framework-bound benchmark endpoints (no DB) shared by every Django-served server
-(massless, uvicorn, granian). Paths match django-bolt's bench cases so the same runner
-can hit bolt too. Payloads are defined once here so all servers emit identical bytes."""
+"""No-DB benchmark endpoints with django-bolt's paths and its JSON fixtures in data/ (MIT)."""
+
+import json
+from pathlib import Path
 
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 
-
-def _items(n):
-    return [{"id": i, "name": f"item-{i}", "value": i * 7, "active": i % 2 == 0} for i in range(n)]
-
-
-JSON_1K = _items(20)  # ~1 KB
-JSON_10K = _items(200)  # ~10 KB
-JSON_100K = _items(2000)  # ~100 KB
+_DATA = Path(__file__).parent / "data"
+JSON_1K = json.loads((_DATA / "1K.json").read_text())
+JSON_10K = json.loads((_DATA / "10K.json").read_text())
+JSON_100K = json.loads((_DATA / "100K.json").read_text())
 
 
 async def root(request):
