@@ -99,10 +99,8 @@ class MasslessHandler(BaseHandler):
         )
         # The massless-owned middleware chain: builds the request/response onion from
         # settings.MIDDLEWARE and runs it in place of Django's get_response_async (see
-        # massless._chain). Phase 1 delegates every middleware to its real Django class,
-        # so chain.run is byte-identical to get_response_async (proven by tests/test_chain.py);
-        # Django's own self._middleware_chain (from load_middleware above) stays as the
-        # whole-chain fallback / differential oracle.
+        # massless._chain). Django's self._middleware_chain stays as the fallback and the
+        # differential-test oracle.
         from massless._chain import MasslessChain  # noqa: PLC0415
 
         self._chain = MasslessChain(self)

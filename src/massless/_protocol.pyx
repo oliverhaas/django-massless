@@ -255,7 +255,7 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
         for _morsel in dj_resp.cookies.values():
             resp.cookies.append(_morsel.OutputString())
     elif getattr(dj_resp, "streaming", False):
-        # Streaming responses are a later phase (the C serializer reads .content, which
+        # Streaming responses are not supported yet (the C serializer reads .content, which
         # a StreamingHttpResponse does not have). Return a clear 501 instead of letting
         # the missing .content surface as an opaque 500.
         _logger.warning("streaming responses are not supported yet (path=%s)", request.path)

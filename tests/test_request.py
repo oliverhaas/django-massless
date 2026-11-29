@@ -45,7 +45,7 @@ def test_path_info_is_plain_and_does_not_promote():
 def test_wrapper_does_not_promote_on_fast_path():
     core = RequestCore.py_create(b"GET", b"/", b"", [])
     req = MasslessRequest(core, {})
-    # Touching a Django-machinery attribute promotes (Phase 2). Before any access
+    # Touching a Django-machinery attribute promotes. Before any access
     # the latch is unset; here we only assert it does NOT promote at construction.
     assert req._is_django is False
 
@@ -227,7 +227,7 @@ def test_get_post_cookies_files_are_identity_stable(attr):
     assert getattr(req, attr) is getattr(req, attr)
 
 
-# --- Phase 3 Task 6: request.auth + lazy request.user ---
+# --- request.auth + lazy request.user ---
 
 
 def test_auth_defaults_none_and_no_promotion():

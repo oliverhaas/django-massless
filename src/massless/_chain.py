@@ -2,12 +2,13 @@
 
 `MasslessChain` builds the request/response onion from ``settings.MIDDLEWARE`` and runs
 it, replacing Django's ``BaseHandler.get_response_async`` / ``_get_response_async`` for the
-massless dispatch path. Owning the loop is what lets later phases substitute a fast
-re-implementation for a known middleware (the registry) instead of running the Python class.
+massless dispatch path. Owning the loop is what lets it substitute a native-async
+re-implementation for a known built-in middleware (``massless._middleware.REGISTRY``) instead
+of running the Django class with its ``sync_to_async`` thread hops.
 
-Phase 1 is pure delegation: every ``settings.MIDDLEWARE`` entry becomes the real Django
-middleware instance, wrapped exactly as ``load_middleware`` wraps it (``convert_exception_to_response``
-+ ``adapt_method_mode``), so ``run()`` is observationally identical to ``get_response_async``.
+Every other ``settings.MIDDLEWARE`` entry becomes the real Django middleware instance, wrapped
+exactly as ``load_middleware`` wraps it (``convert_exception_to_response`` + ``adapt_method_mode``),
+so ``run()`` is observationally identical to ``get_response_async``.
 The build loop, the three hook lists, and ``_run_view`` mirror ``django/core/handlers/base.py``
 line for line; the only seams are that resolution goes through the handler's (router-backed)
 ``resolve_request`` and the helpers (``adapt_method_mode``/``make_view_atomic``/``check_response``)

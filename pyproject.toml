@@ -30,12 +30,10 @@ dependencies = ["httptools>=0.6.4", "msgspec>=0.18", "uvloop>=0.21"]
 # exclusive):
 #   pip install django-massless[django]          # stock Django
 #   pip install django-massless[django-asyncio]  # the async-optimized Django fork
-# massless's own middleware chain (massless._chain) substitutes native-async fast
-# re-implementations for the common built-in middleware (security/common/clickjacking/
-# gzip/conditional-get; see massless._middleware), so the per-middleware sync_to_async
-# tax is removed on stock Django too (~5.6x on the middleware path in-process). The fork
-# additionally rewrites the ORM and remaining built-in middleware as native-async; see
-# benchmarks/results/DROPIN-DJANGO-VARIANTS.md.
+# massless's own middleware chain (massless._chain) substitutes native-async
+# re-implementations for the common built-in middleware (see massless._middleware), so
+# the per-middleware sync_to_async tax is gone on stock Django too. The fork also makes
+# the ORM native-async.
 [project.optional-dependencies]
 django = ["Django>=5.2,<7"]
 django-asyncio = [
@@ -98,9 +96,6 @@ archs = ["arm64"]
 target-version = "py313"
 line-length = 120
 fix = true
-# Recent ruff formats Python code blocks inside Markdown. The plan and spec documents are
-# frozen historical records, so reformatting them is pure churn.
-extend-exclude = ["docs/superpowers"]
 
 [tool.ruff.lint]
 select = ["ALL"]

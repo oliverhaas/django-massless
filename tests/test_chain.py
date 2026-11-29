@@ -1,11 +1,10 @@
 """The massless-owned middleware chain (massless._chain.MasslessChain) must be
 observationally identical to Django's get_response_async for any middleware stack.
 
-Phase 1 builds the chain as pure delegation: every settings.MIDDLEWARE entry is the
-real Django middleware instance, wrapped exactly as Django's load_middleware wraps it.
-So chain.run(request) and handler.get_response_async(request) -- which runs Django's own
-self._middleware_chain -- must produce byte-identical responses. get_response_async is the
-oracle. These tests fix that equivalence before any fast re-implementation is substituted.
+The chain substitutes native-async re-implementations for the common built-ins and wraps
+every other entry exactly as Django's load_middleware does. Either way, chain.run(request)
+and handler.get_response_async(request) -- which runs Django's own self._middleware_chain --
+must produce byte-identical responses. get_response_async is the oracle.
 
 Two kinds of test:
 - the differential: real, deterministic middleware over many view/request shapes, asserting

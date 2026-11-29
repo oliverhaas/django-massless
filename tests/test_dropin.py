@@ -100,7 +100,7 @@ def test_responses_match_django_test_client(server):
 
 
 def test_streaming_response_returns_clear_501(server):
-    # Streaming is a later phase; massless must return a clear 501, not an opaque 500
+    # Streaming is not supported yet; massless must return a clear 501, not an opaque 500
     # from the serializer hitting a StreamingHttpResponse (which has no .content).
     with pytest.raises(urllib.error.HTTPError) as e:
         _get(server + "/stream")
