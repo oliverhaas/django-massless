@@ -6,14 +6,17 @@ resolution, which both paths share).
 """
 
 import asyncio
+import json
 
+import massless._protocol
 import pytest
+from django.conf import settings
 from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
 from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse, StreamingHttpResponse
 from django.test import override_settings
 from django.urls import get_urlconf, path, set_urlconf
 from django.views import View
-from massless._protocol import parse_request
+from massless._protocol import dispatch, parse_request
 from massless._request import MasslessRequest
 
 from massless.handler import MasslessHandler
@@ -162,10 +165,6 @@ def test_fast_dispatch_sets_urlconf_like_django():
     handler = MasslessHandler()
     set_urlconf(None)
     resp = asyncio.run(handler.handle(_mkreq("/ucprobe")))
-    import json
-
-    from django.conf import settings
-
     assert json.loads(bytes(resp.content))["urlconf"] == settings.ROOT_URLCONF
 
 
@@ -179,3 +178,31 @@ def test_fast_path_defers_on_per_request_urlconf_override():
     # Reaching get_response_async (the fallback) still produces a valid response.
     resp = asyncio.run(handler.handle(req))
     assert resp.status_code == 200
+
+
+@FAST
+def test_dispatch_defers_while_another_urlconf_is_active():
+    handler = MasslessHandler()
+
+    async def go():
+        set_urlconf("tests.settings.urls")
+        raw, _keep_alive = await dispatch(handler, parse_request(b"GET /ucprobe HTTP/1.1\r\nHost: x\r\n\r\n"))
+        return raw
+
+    body = asyncio.run(go()).split(b"\r\n\r\n", 1)[1]
+    assert json.loads(body)["urlconf"] == settings.ROOT_URLCONF
+
+
+@FAST
+def test_dispatch_reads_the_active_urlconf_without_get_urlconf(monkeypatch):
+    calls = []
+
+    def get_urlconf_spy(default=None):
+        calls.append(default)
+        return default
+
+    monkeypatch.setattr(massless._protocol, "_get_urlconf", get_urlconf_spy)
+    handler = MasslessHandler()
+    raw, _keep_alive = asyncio.run(dispatch(handler, parse_request(b"GET /ucprobe HTTP/1.1\r\nHost: x\r\n\r\n")))
+    assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert calls == []

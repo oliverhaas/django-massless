@@ -15,4 +15,5 @@ cdef class Response:
     cpdef bytes to_bytes(self, bint keep_alive, bytes method=*)
 
 
+cdef Response new_response(int status, bytes body, bytes content_type, bytes reason)
 cpdef bytes response_to_bytes(Response resp, bint keep_alive)

@@ -1,5 +1,7 @@
 import asyncio
+import contextvars
 import logging
+from threading import get_ident as _get_ident
 
 import httptools
 from asgiref.sync import iscoroutinefunction, sync_to_async
@@ -7,7 +9,9 @@ from django.conf import settings as _settings
 from django.core.handlers.exception import response_for_exception as _response_for_exception
 from django.core.signals import request_started
 from django.db import close_old_connections as _close_old_connections
+from django.urls import base as _urls_base
 from django.urls import get_urlconf as _get_urlconf
+from django.urls import set_urlconf as _set_urlconf
 from django.utils.log import log_response as _log_response
 
 try:
@@ -19,12 +23,70 @@ _logger = logging.getLogger("massless")
 
 from massless._request cimport RequestCore
 from massless._request import MasslessRequest
-from massless._response cimport Response
+from massless._response cimport Response, new_response
 from massless._response import build_http_response
 from massless.responses import _Fast as _FastResponse
 from massless.handler import _LazyResolverMatch
+from massless.handler import db_connected as _db_connected
 
 cdef bytes _CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+
+# The context variable under django.urls.base._urlconfs, read directly by _active_urlconf.
+# get_urlconf() reads an asgiref Local, which takes a lock and, while no urlconf is set,
+# raises and catches an AttributeError: about 1.7 µs per request. The direct read takes
+# about 50 ns. asgiref 3.11 stores a dict in the variable. asgiref 3.13 stores a
+# _Storage(thread_id, data) and ignores storage that another thread tagged.
+cdef object _URLCONF_VAR = None
+cdef bint _URLCONF_TAGGED = False
+
+
+cdef inline object _active_urlconf(object default):
+    """Equal to get_urlconf(default)."""
+    if _URLCONF_VAR is None:
+        return _get_urlconf(default)
+    cdef object stored = _URLCONF_VAR.get(None)
+    if stored is None:
+        return default
+    if _URLCONF_TAGGED:
+        if stored.thread_id != _get_ident():
+            return default
+        stored = stored.data
+    return stored.get("value", default)
+
+
+def _urlconf_round_trip():
+    try:
+        _set_urlconf("massless.urlconf_probe")
+        if _active_urlconf(None) != "massless.urlconf_probe":
+            return False
+        _set_urlconf(None)
+        return _active_urlconf(None) is None
+    except AttributeError:
+        return False
+
+
+def _use_urlconf_var():
+    """Point _active_urlconf at the context variable, if a set_urlconf() round trip reads back.
+
+    The round trip runs in a copied context once per storage layout. Without a layout that
+    reads back, _active_urlconf calls get_urlconf().
+    """
+    global _URLCONF_VAR, _URLCONF_TAGGED
+    try:
+        var = vars(vars(_urls_base._urlconfs)["_storage"])["_data"]
+    except (KeyError, TypeError):
+        return
+    if not isinstance(var, contextvars.ContextVar):
+        return
+    for tagged in (False, True):
+        _URLCONF_VAR, _URLCONF_TAGGED = var, tagged
+        if contextvars.copy_context().run(_urlconf_round_trip):
+            return
+    _URLCONF_VAR, _URLCONF_TAGGED = None, False
+
+
+_use_urlconf_var()
 
 # Pushed into a connection's queue when a graceful drain begins, so an idle worker
 # blocked on queue.get() wakes and exits without a per-request task race.
@@ -151,7 +213,7 @@ cdef Response _django_response_to_massless(object dj_resp):
         ctype_b = ctype.encode("latin1")
     else:
         ctype_b = ctype
-    cdef Response resp = Response(status, {}, body, ctype_b, dj_resp.reason_phrase.encode("latin1"))
+    cdef Response resp = new_response(status, body, ctype_b, dj_resp.reason_phrase.encode("latin1"))
     resp.ct_present = ctype is not None  # distinguish a present-but-empty Content-Type from an absent one (304)
     cdef str name
     cdef object value
@@ -188,6 +250,8 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
     cdef bint took_fast = False
     cdef object rmatch
     cdef object callback
+    cdef object flag
+    cdef dict attrs
     request = MasslessRequest(core, {})
     dj_resp = None
     # Fast path inlined: when the handler has no middleware and no ATOMIC_REQUESTS, route
@@ -198,9 +262,10 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
     # The gate already establishes the active urlconf == the router's (ROOT_URLCONF), so an
     # explicit set_urlconf would be redundant: an unset thread-local resolves to
     # ROOT_URLCONF anyway (get_resolver(None) -> default), so error-handler resolution and
-    # reverse() are correct without paying a per-request thread-local write.
-    if getattr(handler, "_fast_ok", False) and "urlconf" not in request.__dict__ \
-            and _get_urlconf(_settings.ROOT_URLCONF) == handler._router_urlconf:
+    # reverse() are correct without paying a per-request thread-local write. The request
+    # is new and no middleware runs, so it carries no per-request urlconf.
+    if getattr(handler, "_fast_ok", False) \
+            and _active_urlconf(_settings.ROOT_URLCONF) == handler._router_urlconf:
         rmatch = handler._router.match(request.path_info.encode("utf-8"))
         if rmatch is not None:
             took_fast = True
@@ -219,8 +284,9 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
                         dj_resp = await dj_resp.render()
                     else:
                         dj_resp = await sync_to_async(dj_resp.render, thread_sensitive=True)()
-                if asyncio.iscoroutine(dj_resp):
-                    raise RuntimeError("Response is still a coroutine.")
+                    # check_response() already rejected a coroutine from the view itself.
+                    if asyncio.iscoroutine(dj_resp):
+                        raise RuntimeError("Response is still a coroutine.")
             except Exception as exc:
                 dj_resp = await sync_to_async(_response_for_exception, thread_sensitive=False)(request, exc)
             dj_resp._resource_closers.append(request.close)
@@ -243,24 +309,27 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
         # Fast-tier response: serialize the body with msgspec at the C layer (no json.dumps,
         # no Django body re-fold). It is a real HttpResponse subclass, so any header/cookie a
         # middleware set lives on .headers/.cookies; carry them over, letting the C serializer
-        # own Content-Type (from _serialize), Content-Length, and Connection.
+        # own Content-Type (from _serialize), Content-Length, and Connection. Both are built
+        # on first access, so a response whose dict lacks them has nothing to carry over.
         body, ctype = dj_resp._serialize()
-        resp = Response(dj_resp.status_code, {}, body, ctype, b"")
-        resp.ct_present = bool(ctype)
-        for _hname, _hvalue in dj_resp.headers.items():
-            _hlow = _hname.lower()
-            if _hlow == "content-type" or _hlow == "content-length" or _hlow == "connection":
-                continue
-            resp.headers[_hname] = _hvalue
-        for _morsel in dj_resp.cookies.values():
-            resp.cookies.append(_morsel.OutputString())
+        resp = new_response(dj_resp.status_code, body, ctype, b"")
+        attrs = dj_resp.__dict__
+        if "headers" in attrs:
+            for _hname, _hvalue in dj_resp.headers.items():
+                _hlow = _hname.lower()
+                if _hlow == "content-type" or _hlow == "content-length" or _hlow == "connection":
+                    continue
+                resp.headers[_hname] = _hvalue
+        if "cookies" in attrs:
+            for _morsel in dj_resp.cookies.values():
+                resp.cookies.append(_morsel.OutputString())
     elif getattr(dj_resp, "streaming", False):
         # Streaming responses are not supported yet (the C serializer reads .content, which
         # a StreamingHttpResponse does not have). Return a clear 501 instead of letting
         # the missing .content surface as an opaque 500.
         _logger.warning("streaming responses are not supported yet (path=%s)", request.path)
-        resp = Response(501, {}, b"Streaming responses are not supported yet",
-                        b"text/plain; charset=utf-8", b"Not Implemented")
+        resp = new_response(501, b"Streaming responses are not supported yet",
+                            b"text/plain; charset=utf-8", b"Not Implemented")
     else:
         resp = _django_response_to_massless(dj_resp)
         conn = dj_resp.headers.get("Connection")
@@ -283,10 +352,17 @@ async def dispatch(handler, RequestCore core, bint keep_alive=True):
                 pass
         dj_resp._resource_closers.clear()
         dj_resp.closed = True
-        if _aclose_old_connections is not None:
-            await _aclose_old_connections()
-        else:
-            await sync_to_async(_close_old_connections, thread_sensitive=True)()
+        # With _lazy_teardown the close runs only after a DB connection opened in this
+        # connection task (see massless.handler.db_connected). The flag is cleared first,
+        # so a connection that opens during the close is closed by the next teardown.
+        flag = _db_connected.get(None) if getattr(handler, "_lazy_teardown", False) else None
+        if flag is None or flag[0]:
+            if flag is not None:
+                flag[0] = False
+            if _aclose_old_connections is not None:
+                await _aclose_old_connections()
+            else:
+                await sync_to_async(_close_old_connections, thread_sensitive=True)()
     elif hasattr(dj_resp, "aclose"):
         await dj_resp.aclose()
     else:
@@ -380,6 +456,9 @@ class MasslessProtocol(asyncio.Protocol):
     async def _process_loop(self):
         loop = asyncio.get_running_loop()
         inflight = self._handler._inflight
+        # The task runs in its own copy of the context, so this flag is per connection.
+        # It starts set, so the first teardown also closes connections opened before.
+        _db_connected.set([True])
         self._drain_waker = loop.create_task(self._wake_on_drain())
         cdef RequestCore core
         try:

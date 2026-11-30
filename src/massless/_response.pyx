@@ -132,5 +132,18 @@ cdef class Response:
         return b"".join(parts)
 
 
+cdef Response new_response(int status, bytes body, bytes content_type, bytes reason):
+    """A Response with no extra headers, built without the Python-level __init__ call."""
+    cdef Response resp = Response.__new__(Response)
+    resp.status = status
+    resp.headers = {}
+    resp.cookies = []
+    resp.body = body
+    resp.content_type = content_type
+    resp.reason = reason
+    resp.ct_present = bool(content_type)
+    return resp
+
+
 cpdef bytes response_to_bytes(Response resp, bint keep_alive):
     return resp.to_bytes(keep_alive)

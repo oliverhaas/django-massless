@@ -17,10 +17,18 @@ materializes the body via msgspec on first touch and from then on behaves like a
 
 from __future__ import annotations
 
+from functools import cached_property
+from http.cookies import SimpleCookie
+from typing import TYPE_CHECKING
+
+from django.conf import settings
 from django.http import HttpResponse as _DjangoHttpResponse
-from django.http.response import HttpResponseBase
+from django.http.response import ResponseHeaders
 
 from massless._response import serialize_body
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class _Fast(_DjangoHttpResponse):
@@ -35,7 +43,41 @@ class _Fast(_DjangoHttpResponse):
     # HttpResponse holds eager bytes and is always "materialized".
     _materialized = True
 
+    def _lazy_init(self, content_type: str | None, status: int | None) -> None:
+        """Set what ``HttpResponseBase.__init__`` sets, except ``headers`` and ``cookies``."""
+        # Building both costs about 1 µs, and most fast responses never read them.
+        # tests/test_fast_responses.py compares the attributes with Django's.
+        if content_type is None:
+            content_type = f"text/html; charset={settings.DEFAULT_CHARSET}"
+        self._lazy_content_type = content_type
+        self._charset = None
+        self._resource_closers: list[Callable[[], object]] = []
+        self._handler_class = None
+        self.closed = False
+        self._reason_phrase = None
+        if status is not None:
+            try:
+                self.status_code = int(status)
+            except (ValueError, TypeError):
+                msg = "HTTP status code must be an integer."
+                raise TypeError(msg) from None
+            if not 100 <= self.status_code <= 599:  # noqa: PLR2004 - Django's range
+                msg = "HTTP status code must be an integer from 100 to 599."
+                raise ValueError(msg)
+        if not (isinstance(content_type, str) and content_type.isascii() and content_type.isprintable()):
+            self.headers  # noqa: B018 - Django's header validation raises here, as in its __init__
+
+    @cached_property
+    def headers(self) -> ResponseHeaders:  # type: ignore[override]
+        return ResponseHeaders({"Content-Type": self._lazy_content_type})
+
+    @cached_property
+    def cookies(self) -> SimpleCookie:  # type: ignore[override]
+        return SimpleCookie()
+
     def _content_type_bytes(self) -> bytes:
+        if "headers" not in self.__dict__:
+            return self._lazy_content_type.encode("latin1")
         ct = self.headers.get("Content-Type", "")
         return ct.encode("latin1") if isinstance(ct, str) else (ct or b"")
 
@@ -52,9 +94,8 @@ class JsonResponse(_Fast):
     """
 
     def __init__(self, data: object, status: int = 200) -> None:
-        # Initialize through HttpResponseBase (sets headers/cookies/status/Content-Type) and
-        # deliberately skip HttpResponse.__init__, which would eagerly encode the body.
-        HttpResponseBase.__init__(self, content_type="application/json", status=status)
+        # Skip HttpResponse.__init__, which would encode the body now.
+        self._lazy_init("application/json", status)
         self.data = data
         self._materialized = False
 
@@ -92,4 +133,5 @@ class HttpResponse(_Fast):
         content_type: str = "application/octet-stream",
         status: int = 200,
     ) -> None:
-        _DjangoHttpResponse.__init__(self, content=content, content_type=content_type, status=status)
+        self._lazy_init(content_type, status)
+        self.content = content

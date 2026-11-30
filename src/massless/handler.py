@@ -6,11 +6,14 @@ MasslessRequest built from the C buffers instead of an ASGI scope.
 from __future__ import annotations
 
 import asyncio
+import inspect
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from asgiref.sync import iscoroutinefunction, sync_to_async
 from django.core.handlers.base import BaseHandler
 from django.core.handlers.exception import response_for_exception
+from django.db.backends.signals import connection_created
 from django.urls import ResolverMatch
 from django.utils.log import log_response
 
@@ -18,6 +21,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from django.http import HttpRequest, HttpResponseBase
+
+
+# Each HTTP connection task holds a one-item list: [True] after a DB connection opened.
+# Child tasks and sync_to_async threads run in context copies and share the list.
+db_connected: ContextVar[list[bool]] = ContextVar("massless_db_connected")
+
+
+def _note_db_connect(**_kwargs: object) -> None:
+    flag = db_connected.get(None)
+    if flag is not None:
+        flag[0] = True
+
+
+async def _anote_db_connect(**_kwargs: object) -> None:
+    _note_db_connect()
 
 
 class _LazyResolverMatch:
@@ -84,13 +102,35 @@ class MasslessHandler(BaseHandler):
         # a connection pool with CONN_MAX_AGE=0 to own connection lifetime. Off by
         # default (full signal compatibility); see _protocol.dispatch teardown.
         from django.conf import settings  # noqa: PLC0415
+        from django.db import connections  # noqa: PLC0415
 
         self._pool_lifecycle: bool = bool(getattr(settings, "MASSLESS_POOL_LIFECYCLE", False))
+        # With CONN_MAX_AGE=0 a teardown has work only after a connection opened, so
+        # dispatch() skips it while the db_connected flag of its task is clear.
+        self._lazy_teardown: bool = self._pool_lifecycle and all(
+            s.get("CONN_MAX_AGE", 0) == 0 for s in connections.settings.values()
+        )
+        if self._lazy_teardown and "run_async" in inspect.signature(connection_created.connect).parameters:
+            # django-asyncio's aconnect() sends with asend(). One receiver per mode keeps
+            # asend() from running a sync receiver through a thread hop.
+            connection_created.connect(
+                _note_db_connect,
+                weak=False,
+                dispatch_uid="massless.db_connect",
+                run_async=False,
+            )  # type: ignore[call-arg]
+            connection_created.connect(
+                _anote_db_connect,
+                weak=False,
+                dispatch_uid="massless.adb_connect",
+                run_sync=False,
+            )  # type: ignore[call-arg]
+        elif self._lazy_teardown:
+            connection_created.connect(_note_db_connect, weak=False, dispatch_uid="massless.db_connect")
         # Fast dispatch (django-bolt style): when there is no user middleware and no
         # ATOMIC_REQUESTS, a router hit calls the view directly (see _fast_dispatch),
         # skipping get_response_async's middleware chain, exception wrapper, and atomic
         # wrapper. Both preconditions are static, so they are decided once here.
-        from django.db import connections  # noqa: PLC0415
 
         self._fast_ok: bool = (
             self._router is not None

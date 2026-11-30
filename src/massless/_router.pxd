@@ -13,4 +13,7 @@ cdef class Route:
 
 cdef class Router:
     cdef list entries           # ordered: Route (fast) or None (opaque -> bail to Django)
+    cdef dict static            # path bytes -> Route, for literal-only routes the scan returns first
     cpdef tuple match(self, bytes path)
+    cdef tuple _scan(self, bytes path)
+    cdef void _index_static(self)

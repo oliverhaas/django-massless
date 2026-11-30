@@ -7,6 +7,8 @@ _serialize() (no materialization); a middleware that reads/rewrites .content mat
 import asyncio
 import json
 
+import pytest
+from django.http import BadHeaderError, HttpResponseBase
 from django.http import HttpResponse as DjangoHttpResponse
 from django.test import override_settings
 from django.urls import path
@@ -60,6 +62,49 @@ def test_jsonresponse_content_setter_materializes():
     assert body == b"override"
 
 
+@pytest.mark.parametrize(
+    ("ours", "djangos"),
+    [
+        (lambda: massless.JsonResponse({"a": 1}), lambda: HttpResponseBase(content_type="application/json")),
+        (lambda: massless.HttpResponse(b"x"), lambda: DjangoHttpResponse(b"x")),
+    ],
+)
+def test_lazy_response_has_every_attribute_django_init_sets(ours, djangos):
+    r = ours()
+    r.headers  # noqa: B018
+    r.cookies  # noqa: B018
+    assert set(vars(djangos())) <= set(vars(r))
+
+
+def test_lazy_response_without_content_type_gets_djangos_default():
+    ours = massless.HttpResponse(b"x", content_type=None)
+    assert ours["Content-Type"] == DjangoHttpResponse(b"x", content_type=None)["Content-Type"]
+
+
+def test_lazy_response_rejects_header_injection_in_content_type():
+    with pytest.raises(BadHeaderError):
+        massless.HttpResponse(b"x", content_type="text/plain\r\nX-Evil: 1")
+
+
+def _status_or_error(factory):
+    try:
+        return factory().status_code
+    except (TypeError, ValueError) as exc:
+        return type(exc)
+
+
+@pytest.mark.parametrize("status", ["abc", None, 99, 600, "201"])
+def test_lazy_response_takes_status_like_django(status):
+    ours = _status_or_error(lambda: massless.JsonResponse({"a": 1}, status=status))
+    assert ours == _status_or_error(lambda: DjangoHttpResponse(b"x", status=status))
+
+
+def test_untouched_lazy_response_builds_no_header_or_cookie_objects():
+    r = massless.JsonResponse({"a": 1})
+    assert "headers" not in vars(r)
+    assert "cookies" not in vars(r)
+
+
 # ----------------------------------------------------------- through middleware + wire
 
 
@@ -67,7 +112,14 @@ async def fast_json_view(request):
     return massless.JsonResponse({"message": "Hello World"})
 
 
-urlpatterns = [path("fj", fast_json_view)]
+async def fast_json_extras_view(request):
+    resp = massless.JsonResponse({"message": "Hello World"})
+    resp["X-Custom"] = "yes"
+    resp.set_cookie("sid", "abc")
+    return resp
+
+
+urlpatterns = [path("fj", fast_json_view), path("fjx", fast_json_extras_view)]
 
 M = __name__
 STACK = [
@@ -125,3 +177,11 @@ def test_fast_response_clean_fast_path_wire():
     assert text.startswith("HTTP/1.1 200 OK\r\n")
     body = text.split("\r\n\r\n", 1)[1]
     assert json.loads(body) == {"message": "Hello World"}
+
+
+@override_settings(MIDDLEWARE=[], ROOT_URLCONF=M, DEBUG=False)
+def test_fast_path_wire_carries_headers_and_cookies_the_view_set():
+    raw, _ka = asyncio.run(dispatch(MasslessHandler(), _mkcore("/fjx")))
+    text = raw.decode("latin1")
+    assert "X-Custom: yes\r\n" in text
+    assert "Set-Cookie: sid=abc; Path=/\r\n" in text

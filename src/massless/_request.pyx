@@ -102,10 +102,11 @@ class MasslessRequest(WSGIRequest):
         self._core = core
         self.path_params = path_params
         self.method = core.method
-        self.path = core.path
+        path = core.path
+        self.path = path
         # Django's URL resolver reads request.path_info first; expose it as a plain
         # attr so resolution does not trigger promotion (it is just the path).
-        self.path_info = core.path
+        self.path_info = path
         self._is_django = False
         # Fast-tier auth claims, set as a plain instance attribute. Present from
         # construction so reading/writing request.auth never triggers __getattr__

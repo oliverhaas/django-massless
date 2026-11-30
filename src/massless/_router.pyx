@@ -129,11 +129,25 @@ cdef class Route:
 
 cdef class Router:
     cpdef tuple match(self, bytes path):
-        """Return (callback, args, kwargs, route_str) for a fast match, else None.
+        """Return (callback, args, kwargs, route_str, is_async) for a fast match, else None.
 
         None means "defer to Django's resolver" -- either an opaque entry was reached in
         URLconf order or nothing matched. A non-None result equals Django's resolution.
         """
+        cdef object hit = self.static.get(path)
+        cdef Route r
+        if hit is not None:
+            r = <Route>hit
+            return (r.callback, (), r.default_args.copy(), r.route_str, r.is_async)
+        cdef tuple found = self._scan(path)
+        if found is None:
+            return None
+        r = <Route>found[0]
+        return (r.callback, (), found[1], r.route_str, r.is_async)
+
+    cdef tuple _scan(self, bytes path):
+        """(Route, kwargs) of the first entry in URLconf order that matches ``path``, or
+        None when nothing matches or an opaque entry comes first."""
         cdef Py_ssize_t plen = len(path)
         if plen == 0 or path[0] != 47:  # must start with '/'
             return None
@@ -145,8 +159,28 @@ cdef class Router:
             r = <Route>entry
             kw = r.try_match(path, 1, plen)  # skip the leading '/'
             if kw is not None:
-                return (r.callback, (), kw, r.route_str, r.is_async)
+                return (r, kw)
         return None
+
+    cdef void _index_static(self):
+        """Map the path of each literal-only route to the route, so match() finds it
+        without the scan. A path goes in only when the scan itself returns that route,
+        so an earlier route that also matches it, or an earlier opaque entry, keeps
+        priority."""
+        cdef Route r
+        cdef bytes key
+        cdef tuple found
+        self.static = {}
+        for entry in self.entries:
+            if entry is None:
+                continue
+            r = <Route>entry
+            if any(kind != K_LIT for kind in r.part_kind):
+                continue
+            key = b"/" + (<bytes>r.part_lit[0] if r.n_parts else b"")
+            found = self._scan(key)
+            if found is not None and found[0] is r:
+                self.static[key] = r
 
     def stats(self):
         """(fast_routes, opaque_markers) -- for diagnostics/tests."""
@@ -279,4 +313,5 @@ def build_router(urlconf=None):
     cdef Router router = Router.__new__(Router)
     router.entries = []
     _walk(resolver.url_patterns, [], "", router.entries)
+    router._index_static()
     return router
