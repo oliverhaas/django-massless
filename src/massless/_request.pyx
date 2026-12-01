@@ -1,6 +1,8 @@
 import io
 from urllib.parse import parse_qs, unquote, unquote_to_bytes
 
+from django.conf import settings
+from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest
 from django.core.handlers.wsgi import WSGIRequest
 
@@ -274,7 +276,14 @@ class MasslessRequest(WSGIRequest):
     # --- bounded overrides for property/method attrs that bypass __getattr__ ---
     @property
     def body(self):
-        self._ensure_promoted()
+        # Nothing reads the stream of an un-promoted request, so the size limit is
+        # the only check of HttpRequest.body that applies.
+        if not self._is_django:
+            body = self._core.body
+            limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+            if limit is not None and len(body) > limit:
+                raise RequestDataTooBig("Request body exceeded settings.DATA_UPLOAD_MAX_MEMORY_SIZE.")
+            return body
         return HttpRequest.body.fget(self)
 
     @property

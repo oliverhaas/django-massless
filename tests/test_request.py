@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest
 from massless._request import MasslessRequest, RequestCore
 
@@ -131,7 +132,6 @@ def test_getattr_recursion_guard_clean_attributeerror():
 @pytest.mark.parametrize(
     "access",
     [
-        lambda r: r.body,
         lambda r: r.headers["X-Test"],
         lambda r: r.get_host(),
         lambda r: r.scheme,
@@ -154,16 +154,27 @@ def test_property_access_promotes(access):
     assert req._is_django is True
 
 
-def test_body_returns_bytes_after_promote():
+def test_body_reads_without_promotion_and_post_still_parses():
     core = RequestCore.py_create(
         b"POST",
         b"/",
         b"",
-        [(b"host", b"ex.com"), (b"content-type", b"text/plain")],
-        b"hello",
+        [(b"host", b"ex.com"), (b"content-type", b"application/x-www-form-urlencoded")],
+        b"a=1",
     )
     req = MasslessRequest(core, {})
-    assert req.body == b"hello"
+    assert req.body == b"a=1"
+    assert req._is_django is False
+    assert req.POST["a"] == "1"
+    assert req.body == b"a=1"
+
+
+def test_body_over_the_upload_limit_raises(settings):
+    settings.DATA_UPLOAD_MAX_MEMORY_SIZE = 4
+    core = RequestCore.py_create(b"POST", b"/", b"", [(b"host", b"ex.com")], b"hello")
+    req = MasslessRequest(core, {})
+    with pytest.raises(RequestDataTooBig):
+        _ = req.body
 
 
 # --- Task 6: GET/POST/COOKIES/FILES auto-promote (bypass __getattr__ as descriptors) ---

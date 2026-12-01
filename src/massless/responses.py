@@ -87,7 +87,7 @@ class _Fast(_DjangoHttpResponse):
 
 
 class JsonResponse(_Fast):
-    """A JSON response serialized with msgspec, lazily.
+    """A JSON response serialized with msgspec, lazily; pydantic models encode as ``model_dump_json()``.
 
     The body is not encoded until something reads ``.content`` (msgspec, once) or the C
     serializer calls ``_serialize()`` on the clean fast path (msgspec, no materialization).

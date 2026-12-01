@@ -64,6 +64,41 @@ TCP (SO_REUSEPORT) -> uvloop -> Cython protocol -> httptools parse
   `request_started` and `request_finished` signals and returns DB connections directly.
   This needs a connection pool and `CONN_MAX_AGE = 0`.
 
+## API schemas
+
+`massless.parse(request, Schema)` decodes the JSON body and validates it against `Schema`.
+A pydantic model validates with pydantic. Any other type validates with msgspec: a
+`msgspec.Struct`, a dataclass, a `TypedDict` or a container such as `list[Item]`.
+`massless.JsonResponse` encodes msgspec types itself and pydantic models with their own
+serializer, so the bytes equal `model_dump_json()`. pydantic is optional.
+
+```python
+import msgspec
+import massless
+
+
+class UserIn(msgspec.Struct):
+    name: str
+    email: str
+
+
+async def create_user(request):
+    user = massless.parse(request, UserIn)
+    return massless.JsonResponse(user, status=201)
+```
+
+An invalid body raises `massless.ValidationError`, a subclass of Django's `BadRequest`.
+The view therefore answers 400 under every server, the Django test client included. To
+send the errors as JSON, set the 400 handler in the root URLconf:
+
+```python
+handler400 = "massless.bad_request"  # 400 {"detail": [{"msg": "..."}]}
+```
+
+With `DEBUG = True`, Django shows its debug page for a `BadRequest` instead of calling the
+handler. On one core, a msgspec schema adds about 0.2 µs per request over an untyped decode
+of a five-field body, and a pydantic schema about 2 µs.
+
 ## HTTP fidelity
 
 massless matches the same project under uvicorn+Django. On the request side that covers

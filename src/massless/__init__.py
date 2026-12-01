@@ -5,5 +5,6 @@ materialization until a handler touches it.
 """
 
 from massless.responses import HttpResponse, JsonResponse
+from massless.schema import ValidationError, bad_request, parse
 
-__all__ = ["HttpResponse", "JsonResponse"]
+__all__ = ["HttpResponse", "JsonResponse", "ValidationError", "bad_request", "parse"]

@@ -5,13 +5,25 @@ from http import HTTPStatus
 import msgspec
 
 
+def _enc_hook(obj):
+    # msgspec calls this only for types it cannot encode itself. A pydantic model
+    # encodes with its own serializer, as model_dump_json() does.
+    serializer = getattr(type(obj), "__pydantic_serializer__", None)
+    if serializer is None:
+        raise TypeError(f"Encoding objects of type {type(obj).__name__} is unsupported")
+    return msgspec.Raw(serializer.to_json(obj))
+
+
+cdef object _encode = msgspec.json.Encoder(enc_hook=_enc_hook).encode
+
+
 cpdef tuple serialize_body(object obj):
     """Return (body_bytes, content_type_bytes) for a view return value."""
     if isinstance(obj, bytes):
         return obj, b"application/octet-stream"
     if isinstance(obj, str):
         return (<str>obj).encode("utf-8"), b"text/plain; charset=utf-8"
-    return msgspec.json.encode(obj), b"application/json"
+    return _encode(obj), b"application/json"
 
 
 # Full IANA reason-phrase table (matches uvicorn's STATUS_LINE / http.client.responses),
